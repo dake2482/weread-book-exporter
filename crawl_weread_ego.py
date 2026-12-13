@@ -11,8 +11,15 @@
     → 等绘制稳定 → drain 字符 → 收集插图，结果以 RESULT: JSON 行返回 Python
   - 翻页节奏（随机延时/长停顿）、断点续传、逐页落盘与原版完全一致
 
+文本重建相对上游做了三处修正（上游的过滤器是按纯中文书写的，会破坏英文）：
+  1. 不再把「长度≥2 的纯英文块」当测量串丢弃——画布会把字距成对的字母（it/ti/li）合并绘制
+  2. 按字符坐标余量还原同一行内英文单词间的空格——画布逐字绘制且不绘制空格
+  3. 拼行成段时在英文单词间折行的位置补回空格——换行处原本就是一个空格
+对应实现在文件前部的 EGO_HOOK / split_pages_v2 / page_lines_v2 / render_md_v2。
+
 用法: python crawl_weread_ego.py <微信读书链接或ID> [--force]
 """
+import collections
 import json
 import os
 import random
@@ -23,24 +30,384 @@ import time
 import urllib.request
 
 from crawl_weread import (
-    BASE, HOOK, IMGS_JS, PAGE_DELAY_RANGE, LONG_PAUSE_EVERY, LONG_PAUSE_RANGE,
+    BASE, IMGS_JS, PAGE_DELAY_RANGE, LONG_PAUSE_EVERY, LONG_PAUSE_RANGE, SENT_END_RE,
     next_long_pause_at, get_crawl_state, save_crawl_state,
-    extract_book_id, download_all_images,
-    split_pages, page_lines, match_catalog_title, render_md, norm,
+    extract_book_id, download_all_images, size_of, cls_of,
+    match_catalog_title, norm,
 )
 
 EGO_BIN = os.environ.get("EGO_BROWSER_BIN", os.path.expanduser("~/.local/bin/ego-browser"))
+# 输出根目录。默认是仓库下的 output/；冒烟测试时用环境变量 WEREAD_OUTPUT_DIR 指到临时目录，免得碰正式数据。
+OUTPUT_DIR = os.environ.get("WEREAD_OUTPUT_DIR", os.path.join(BASE, "output"))
 
-# 幂等版 HOOK：重复 evaluate 不会造成 fillText 二次包裹（否则字符会重复入列）
-EGO_HOOK = HOOK.replace(
-    "(function() {",
-    "(function() {\n    if (window.__wr_installed) return;\n    window.__wr_installed = true;",
-    1,
-)
-assert EGO_HOOK != HOOK, "HOOK 幂等护栏插入失败"
+# Canvas 挂钩（自包含，不派生自上游 HOOK）。相比上游多记录每个字符块的实测宽度 w：
+# 画布逐字绘制且不绘制英文单词间的空格，空格只体现为字符坐标间距，还原它必须知道字符宽度。
+# 幂等：重复 evaluate 不会二次包裹 fillText（否则字符会重复入列），也不会清空已捕获的缓冲。
+EGO_HOOK = """
+(function() {
+    var P = CanvasRenderingContext2D.prototype;
+    if (P.__wr_v2) return;
+    window.__wr_chars = [];
+    window.__wr_seq = 0;
+    var origClear = P.clearRect;
+    var origFill = P.fillText;
+    P.clearRect = function(x, y, w, h) {
+        if (w > 100 && h > 100) window.__wr_seq++;
+        return origClear.apply(this, arguments);
+    };
+    P.fillText = function(text, x, y) {
+        if (text && text.trim()) {
+            var st = (this.canvas && this.canvas.getAttribute('style')) || '';
+            var wd = 0;
+            try { wd = this.measureText(text).width; } catch (e) {}
+            window.__wr_chars.push({
+                t: text,
+                x: Math.round(x * 10) / 10,
+                y: Math.round(y * 10) / 10,
+                w: Math.round(wd * 100) / 100,
+                f: String(this.font),
+                side: st.includes('right:') ? 1 : 0,
+                seq: window.__wr_seq
+            });
+        }
+        return origFill.apply(this, arguments);
+    };
+    P.__wr_v2 = true;
+    window.__wr_drain = function() {
+        var out = window.__wr_chars;
+        window.__wr_chars = [];
+        return out;
+    };
+    window.__wr_count = function() { return window.__wr_chars.length; };
+})();
+"""
+
+# 英文单词边界：实测相邻 ASCII 字符的坐标余量，紧排时 ≤0.03 倍字号（同一单词内、单词与紧邻的
+# 标点），有空格时为 0.2~0.55 倍字号（18px 字号 5.6~8px，两端对齐会再拉宽）；12 个样本页共 1563
+# 对相邻字符里，0.08~0.2 之间一对都没有。取 0.15 倍字号作为分界，两侧都有充足余量。
+_WORD_GAP_RATIO = 0.15
+# 全角空格（中文与其它字符之间）：实测为 1.0 倍字号；中文之间被两端对齐拉开的最大约 0.41 倍字号，
+# 中英文紧挨着时 ≤0.06 倍字号，0.6~1.0 之间没有样本。取 0.6 倍字号作为分界。
+_FULL_GAP_RATIO = 0.6
+_ASCII_CHAR = re.compile(r"[\x21-\x7e]")
+# 不可见格式字符：零宽空格/连字符类、BOM、软连字符
+_INVISIBLE = re.compile(r"[\u200b-\u200f\u2060-\u2064\ufeff\u00ad]")
+_ASCII_ONLY = re.compile(r"^[\x20-\x7e]+$")
+
+# 英文文本还原的证据计数（抓取时累计，随逐页数据落盘，供 verify_book.py 核对）。
+# 英文损伤有三种形态，都能在抓取时留下确定的痕迹，比事后从结果文本反推可靠：
+#   latin_pairs    画布上成对绘制的字母块（it/ti/li…）——上游过滤器会把它们当探测字符丢掉，造成 Reddit→Redd
+#   word_gaps      同一行内按坐标还原出的单词间空格——上游不还原，造成 Google AI Mode→GoogleAIMode
+#   wrap_gaps      英文句子在单词间折行处补回的空格——上游按中文习惯直接拼接
+# 一本书只要含较多英文，这三项就都应该 > 0；用上游旧逻辑抓的书这三项全都是 0。
+ENGLISH_EVIDENCE = collections.Counter()
+
+
+# 相邻两行是「同一段落的续行」还是「另起一行/段落」，看行距（到下一行的基线距离 ÷ 字号）。
+# 实测（推荐语 + 两章正文，共约 500 处相邻行）：正文续行 1.8~2.0 倍，段落间隔 2.7~3.0 倍；
+# 引文续行 1.25~1.41 倍，独立条目（推荐人的名字与头衔各占一行）2.05~2.50 倍。
+# 引文的 1.41 与 2.05 之间一处样本都没有，阈值取中间的 1.8。
+# （曾把阈值写成 2.05 并用「大于」判断，行距恰好 2.05 的 6 行名字被当成了续行。）
+_LINE_BREAK_LEAD = 1.8
+
+
+def _is_word_gap(a, b):
+    """同行相邻的两个字符块之间是否隔着空格
+
+    两类空格，间隙大小差得很远：
+    - 英文空格：两侧都是 ASCII 字符，间隙 0.2~0.55 倍字号；
+    - 全角空格：至少一侧是中文等非 ASCII 字符，间隙约 1.0 倍字号（「李一诺　公众号」）。
+    中文之间因两端对齐被拉开的间隙最大约 0.41 倍字号，不是空格；中英文紧挨着时 ≤0.06 倍字号。
+    """
+    if not a.get("w"):
+        return False
+    gap = b["x"] - (a["x"] + a["w"])
+    ratio = gap / size_of(a["f"])
+    a_ascii, b_ascii = bool(_ASCII_CHAR.fullmatch(a["t"][-1])), bool(_ASCII_CHAR.fullmatch(b["t"][0]))
+    if a_ascii and b_ascii:
+        return ratio > _WORD_GAP_RATIO
+    return ratio > _FULL_GAP_RATIO
+
+
+# 行尾英文单词与下一行行首英文单词之间通常是英文句子在单词间折行，换行处本身就是一个空格。
+# 例外是无法断行的长串（正则、URL）被从中间硬断，例如 "…|bar" ▏"d\\.google…"：断点紧邻代码符号。
+_WRAP_CODE_CHARS = set("\\/:;=+*?#~^$_<>")
+_ASCII_WORD_TAIL = re.compile(r"([A-Za-z0-9]+)$")
+_ASCII_WORD_HEAD = re.compile(r"^([A-Za-z0-9]+)")
+
+
+def _is_wrap_gap(left, right):
+    """上一行末尾与下一行开头之间是否隔着英文空格"""
+    lw = _ASCII_WORD_TAIL.search(left)
+    rw = _ASCII_WORD_HEAD.search(right)
+    if not lw or not rw:
+        return False
+    before = left[lw.start() - 1] if lw.start() > 0 else ""
+    after = right[rw.end():rw.end() + 1]
+    return before not in _WRAP_CODE_CHARS and after not in _WRAP_CODE_CHARS
+
+
+def split_pages_v2(chars):
+    """上游 split_pages 的修正版：按 (seq, side) 以及 y 坐标回跳切分为独立单页。
+
+    区别在字符块过滤。上游把「长度≥2 的纯英文块」一律当作渲染器的测量串丢弃，但画布会把
+    字距成对的字母（it/ti/li…）合并绘制，这些全是真实文字，误删后英文单词缺字母
+    （Reddit→Redd、Perplexity→Perplexy）。这里只丢弃真正的探测串：
+    "abcdefg…" 开头的，以及同页同栏同基线上没有任何邻居的孤立英文块。
+    """
+    real = []
+    for c in chars:
+        t = _INVISIBLE.sub("", c["t"])
+        if not t.strip() or t.startswith("abcdefg"):
+            continue
+        c = dict(c)
+        c["t"] = t
+        real.append(c)
+
+    rowmates = collections.Counter((c["seq"], c["side"], round(c["y"] / 4)) for c in real)
+    kept = []
+    for c in real:
+        if (len(c["t"]) > 1 and _ASCII_ONLY.fullmatch(c["t"])
+                and rowmates[(c["seq"], c["side"], round(c["y"] / 4))] == 1):
+            continue
+        # 有同行邻居的成对字母块是真实文字（上游过滤器会把它丢掉），记一笔作为英文还原生效的证据
+        if len(c["t"]) > 1 and _ASCII_ONLY.fullmatch(c["t"]) and not c["t"].startswith("abcdefg"):
+            ENGLISH_EVIDENCE["latin_pairs"] += 1
+        kept.append(c)
+    real = kept
+
+    if not real:
+        return []
+
+    pages = []
+    cur = []
+    cur_key = None
+    last_y = -1.0
+
+    for c in real:
+        key = (c["seq"], c["side"])
+        if cur_key is None:
+            cur_key = key
+            cur = [c]
+            last_y = c["y"]
+            continue
+        if key != cur_key or (len(c["t"]) == 1 and last_y > 250 and c["y"] < last_y - 80):
+            if cur:
+                pages.append((cur_key[1], cur))
+            cur = [c]
+            cur_key = key
+            last_y = c["y"]
+        else:
+            cur.append(c)
+            if len(c["t"]) == 1:
+                last_y = c["y"]
+    if cur:
+        pages.append((cur_key[1], cur))
+    return pages
+
+
+def page_lines_v2(chars):
+    """上游 page_lines 的修正版：组装行文本时按字符坐标余量还原空格。
+
+    每行带一个 lead 字段：到同栏下一行的行距（字号倍数）；该栏最后一行没有下一行，lead 为 None。
+    """
+    rows = {}
+    for c in chars:
+        rows.setdefault(round(c["y"] / 3) * 3, []).append(c)
+    raw_lines = []
+    for yk in sorted(rows):
+        row = sorted(rows[yk], key=lambda c: c["x"])
+        parts = []
+        for i, c in enumerate(row):
+            if i and _is_word_gap(row[i - 1], c):
+                parts.append(" ")
+                ENGLISH_EVIDENCE["word_gaps"] += 1
+            parts.append(c["t"])
+        text = "".join(parts).strip()
+        if not text:
+            continue
+        f = collections.Counter(c["f"] for c in row).most_common(1)[0][0]
+        raw_lines.append({"y": yk, "text": text, "cls": cls_of(f), "size": round(size_of(f), 1),
+                          "side": row[0]["side"], "seq": row[0]["seq"]})
+    # 行距：同一栏（seq、side 相同）内相邻两行
+    for a, b in zip(raw_lines, raw_lines[1:]):
+        if (a["seq"], a["side"]) == (b["seq"], b["side"]) and a["size"]:
+            a["lead"] = round((b["y"] - a["y"]) / a["size"], 2)
+    for ln in raw_lines:
+        ln.setdefault("lead", None)
+
+    out = []
+    for ln in raw_lines:
+        if (out and out[-1]["cls"] == "title" and ln["cls"] == "title"
+                and out[-1]["size"] == ln["size"] and ln["y"] - out[-1]["y"] < 55):
+            out[-1]["text"] += (" " if _is_wrap_gap(out[-1]["text"], ln["text"]) else "") + ln["text"]
+            out[-1]["y"] = ln["y"]
+            out[-1]["lead"] = ln["lead"]
+        else:
+            out.append(ln)
+    return out
+
+
+def render_md_v2(title, blocks, ch_idx):
+    """上游 render_md 的修正版：把一章的块列表渲染成 Markdown。
+
+    相对上游：
+    - 拼行成段时，在英文单词间折行的位置补回空格。上游按中文习惯直接拼接相邻两行，
+      英文句子在单词间折行时不补会得到 "Google AIOverviews"、"OrganicResearch" 这类粘连词。
+    - 支持 "subhead" 块：章内小标题输出为 "## 标题"。上游遇到它不认识的块类别会直接丢弃。
+    其余（正文按句末标点合段、引文块、加粗块、插图编号）与上游一致。
+    """
+    blocks = [dict(b) for b in blocks]
+    for a, b in zip(blocks, blocks[1:]):
+        if (a["type"] == b["type"] == "line" and a["cls"] == b["cls"]
+                and a["cls"] in ("js", "yw") and _is_wrap_gap(a["text"], b["text"])
+                and not (a.get("lead") is not None and a["lead"] > _LINE_BREAK_LEAD)):   # 另起一行的不是折行
+            a["text"] += " "
+            ENGLISH_EVIDENCE["wrap_gaps"] += 1
+
+    out = ["# %s\n" % title]
+    imgs = []
+    img_n = 0
+    buf, buf_cls = [], None   # 同类别的连续行
+
+    def flush():
+        nonlocal buf, buf_cls
+        if buf and buf_cls == "js":
+            merged = []
+            for blk in buf:
+                line = blk["text"]
+                if merged and not SENT_END_RE.search(merged[-1]):
+                    merged[-1] += line
+                else:
+                    merged.append(line)
+            for m in merged:
+                if m.strip():
+                    out.extend([m.strip(), ""])
+        elif buf and buf_cls == "yw":
+            # 引文块里相邻的行：行距紧的是同一段落的续行，直接接上；行距大的是另起一行的条目
+            # （推荐人的名字与头衔各占一行），用 <br> 分开，不能粘成一行。
+            # 没有 lead 信息（旧版抓取数据）时维持原行为，直接拼接。
+            parts = [buf[0]["text"]]
+            for prev, cur in zip(buf, buf[1:]):
+                lead = prev.get("lead")
+                brk = lead is not None and lead > _LINE_BREAK_LEAD
+                parts.append(("<br>" if brk else "") + cur["text"])
+            out.extend(['<p class="yw">%s</p>' % "".join(parts).strip(), ""])
+        elif buf and buf_cls == "fang":
+            for blk in buf:
+                if blk["text"].strip():
+                    out.extend(['<p class="fang">%s</p>' % blk["text"].strip(), ""])
+        buf, buf_cls = [], None
+
+    for b in blocks:
+        if b["type"] == "img":
+            flush()
+            img_n += 1
+            m = re.search(r"\.(jpg|jpeg|png|gif|webp)", b["src"].lower())
+            name = "ch%04d_img%02d.%s" % (ch_idx, img_n, m.group(1).replace("jpeg", "jpg") if m else "jpg")
+            out.append("![图](images/%s)\n" % name)
+            imgs.append({"src": b["src"], "name": name})
+        elif b["cls"] == "subhead":
+            flush()
+            if b["text"].strip():
+                out.extend(["## %s" % b["text"].strip(), ""])
+        else:
+            if b["cls"] != buf_cls:
+                flush()
+                buf_cls = b["cls"]
+            buf.append(b)
+    flush()
+    return "\n".join(out).rstrip() + "\n", imgs
+
+
+def text_len_of(body):
+    """章节正文的字数（不计标题行、Markdown 标题标记和 HTML 标签）"""
+    plain = re.sub(r"<[^>]+>", "", body)
+    plain = re.sub(r"(?m)^#{1,6}\s*", "", plain)
+    return len(plain.split("\n", 1)[1]) if "\n" in plain else 0
+
+
+# 标题的编号样式。大字号行算不算新章节，取决于它的编号样式有没有出现在官方目录里：
+# 按「第N章 / 第N节」编排目录的书，正文里「一、二、三」的大字号行只是章内小标题。
+_NUM_STYLES = [
+    ("第N章", re.compile(r"^第\s*[0-9０-９零一二三四五六七八九十百千两]+\s*[章回]")),
+    ("第N节", re.compile(r"^第\s*[0-9０-９零一二三四五六七八九十百千两]+\s*[节讲部篇卷]")),
+    ("Part", re.compile(r"^(?:Chapter|CHAPTER|Part|PART)\s+[0-9IVX]+")),
+    ("（一）", re.compile(r"^[（(][一二三四五六七八九十0-9]+[）)]")),
+    ("一、", re.compile(r"^[一二三四五六七八九十]+\s*[、.．]")),
+]
+
+
+def _number_style(text):
+    """标题的编号样式；没有编号返回 None。数字编号按层级区分（"1.1" 与 "1.1.1" 是不同层级）。"""
+    m = re.match(r"^(\d+(?:\.\d+)+)", text)
+    if m:
+        return "数字%d级" % (m.group(1).count(".") + 1)
+    if re.match(r"^\d{1,3}[、.．](?!\d)", text):
+        return "数字1级"
+    for name, rx in _NUM_STYLES:
+        if rx.match(text):
+            return name
+    return None
+
+
+def catalog_number_styles(catalog):
+    return {s for s in (_number_style(c) for c in catalog) if s}
+
+
+def merged_heading(cur_title, text, catalog):
+    """章标题在书页上分两行显示时（「推荐序」+「构建有成效的职场人生」、「第一章」+「如何打造人脉力」），
+    返回合并后的完整标题；不是这种情形返回 None。
+
+    依据只看官方目录：当前章标题与这一行拼起来，恰好等于（或包含）某个目录条目，才合并。
+    书页上紧挨着的两个独立标题（「如何把熟人变成朋友」+「系统化地进行人脉管理」是两节）拼起来
+    不对应任何目录条目，不会被误合并。
+    """
+    if not cur_title or norm(text) == norm(cur_title):
+        return None
+    joined = norm(cur_title) + norm(text)
+    for c in catalog:
+        nc = norm(c)
+        if nc and nc == joined:
+            return c
+    return None
+
+
+def classify_line(text, cls, cur_title, catalog, catalog_styles, seen_titles, prev_heading=None):
+    """判断一行文本对章节切分的意义，返回 (动作, 数据)：
+
+      "chapter" → (新章节标题, 与标题画在同一行、粘在标题后面的正文)
+      "subhead" → 章内小标题文本
+      "skip"    → 标题行的不可见重绘，丢弃
+      "line"    → 普通正文行（重复出现的当前章标题也走这里，渲染时会被丢弃）
+
+    上游的兜底规则是「大字号且与当前章标题不同 → 新章节」，会把章内小标题全部切成章节。
+    这里限定：带编号的大字号行，只有编号样式出现在官方目录里才算新章节；其余保留为章内小标题。
+
+    prev_heading 是紧挨在上一行、其后还没有任何正文的标题文字（norm 之后）。画布会把章内
+    小标题先按标题样式画一遍，紧接着再按正文字号把同样的文字画一遍——页面上只能看到第一遍
+    （已对照浏览器截图确认），第二遍必须丢弃，否则每个小标题下面都会多出一行重复文字。
+    """
+    if prev_heading and norm(text) == prev_heading:
+        return "skip", None
+    matched_title, remainder = match_catalog_title(text, catalog, seen_titles)
+    if matched_title and norm(matched_title) != norm(cur_title):
+        return "chapter", (matched_title, remainder)
+    if cls == "title" and norm(text) != norm(cur_title):
+        if norm(text) in norm(cur_title):
+            return "line", None   # 当前章标题的一部分（折行的后半行、重复的标题），不是新内容
+        style = _number_style(text)
+        if not catalog or style is None or style in catalog_styles:
+            return "chapter", (text, "")
+        return "subhead", text
+    return "line", None
 
 
 # ---------------------------------------------------------------- ego 桥接层
+
+class LoginRequired(RuntimeError):
+    """ego lite 里的微信读书未登录：登录是用户本人的身份操作，只能交还控制权后等待"""
+
 
 def ego_run(js, timeout=120, retries=2):
     """执行一段 ego-browser nodejs 脚本，返回其打印的 RESULT: JSON 行。
@@ -63,11 +430,20 @@ def ego_run(js, timeout=120, retries=2):
             if line.startswith("RESULT:"):
                 m = line[len("RESULT:"):]
         if m is None:
+            # ego 的硬停止（任务空间归用户控制等）：明确要求不重试、不自行接管，原样上抛
+            if "browser commands are paused" in out or "hard stop" in out:
+                raise RuntimeError(
+                    "ego 浏览器命令已暂停：任务空间当前由用户控制。"
+                    "需用户明确同意后，用 takeOverTaskSpace 接管再续跑。\n" + out[-600:]
+                )
             last_err = RuntimeError("ego-browser 未返回结果: " + out[-800:])
             continue
         data = json.loads(m)
         if isinstance(data, dict) and data.get("fatal"):
-            raise RuntimeError("ego-browser 执行失败: %s" % data["fatal"])
+            msg = str(data["fatal"])
+            if "EGO_TASK_SPACE_NAME_IN_USE" in msg:
+                raise LoginRequired("任务空间当前由用户控制（上次因未登录而交出），需先 takeOverTaskSpace 接管再续跑")
+            raise RuntimeError("ego-browser 执行失败: %s" % msg)
         return data
     raise last_err
 
@@ -76,12 +452,11 @@ def js_preamble(space_arg):
     """连接（或创建）任务空间，并取回页面 p1"""
     return """
 const task = await taskSpace(%s);
-let page = null;
-try { page = task.page("p1"); } catch (e) {}
-if (!page) {
-  const ps = await task.pages();
-  if (ps.length) page = ps[0];
-}
+// task.page(label) 对不存在的标签也返回真值句柄，所以先用 pages() 确认标签真实存在
+// （从用户手里接管回的空间可能已没有 p1 标签）
+let managed = await task.pages();
+const lbl = (managed.find((p) => p.label === "p1") || managed[0] || {}).label;
+let page = lbl ? task.page(lbl) : null;
 if (!page) {
   const tabs = await task.tabs();
   page = tabs.length ? await task.adopt(tabs[0].page) : await task.newPage();
@@ -138,18 +513,12 @@ const main = async () => {
     if (t !== "function") await page.evaluate(HOOK);
   } catch (e) { try { await page.evaluate(HOOK); } catch (e2) {} }
 
-  const cookieNames = async () => {
-    try {
-      const r = await page.cdp("Network.getCookies", { urls: ["https://weread.qq.com"] });
-      return (r.cookies || []).map((c) => c.name);
-    } catch (e) { return []; }
-  };
-  let cookies = await cookieNames();
-  const t0 = Date.now();
-  while (!(cookies.includes("wr_vid") && (cookies.includes("wr_skey") || cookies.includes("wr_rt")))) {
-    if (Date.now() - t0 > 300000) throw new Error("login timeout: 请在 ego lite 中登录微信读书后重试");
-    await new Promise((r) => setTimeout(r, 3000));
-    cookies = await cookieNames();
+  // 登录判定：只看顶栏是否出现「登录」链接（已登录时该位置是头像）。
+  // 不读 cookie：ego lite 禁止读取 cookie；阅读器 DOM 未登录时同样存在，不能当作登录依据。
+  const isLoggedOut = () => page.evaluate(() => Array.from(document.querySelectorAll("a.readerTopBar_link")).some((a) => (a.textContent || "").trim() === "登录"));
+  if (await isLoggedOut()) {
+    await task.handOff();   // 登录由用户本人在 ego lite 中完成，不代点、不等待
+    return { needLogin: true, spaceId: task.spaceId };
   }
 
   // 唤出右侧自动隐藏的工具栏；若处于上下滚动模式则点击切换为水平双栏
@@ -178,7 +547,10 @@ const main = async () => {
 try { console.log("RESULT:" + JSON.stringify(await main())); }
 catch (e) { console.log("RESULT:" + JSON.stringify({ fatal: String((e && e.message) || e) })); }
 """ % (json.dumps(EGO_HOOK), json.dumps(IMGS_JS), json.dumps(url))
-    return ego_run(js, timeout=timeout)
+    setup = ego_run(js, timeout=timeout)
+    if setup.get("needLogin"):
+        raise LoginRequired("微信读书未登录，任务空间已交还用户")
+    return setup
 
 
 def ego_navigate(space_id, nav_idx, timeout=90):
@@ -264,13 +636,14 @@ catch (e) { console.log("RESULT:" + JSON.stringify({ fatal: String((e && e.messa
 
 # ---------------------------------------------------------------- 主流程
 
-def main(book_id_or_url, force=False):
+def main(book_id_or_url, force=False, max_pages=None):
+    """max_pages：只抓前 N 页就停（冒烟测试用），此时不把书标记为已完成"""
     book_id = extract_book_id(book_id_or_url)
     if not book_id:
         print("❌ 错误: 未能解析出有效的微信读书书籍 ID 或链接")
         return False
 
-    book_dir = os.path.join(BASE, "output", book_id + "_v2")
+    book_dir = os.path.join(OUTPUT_DIR, book_id + "_v2")
     md_dir = os.path.join(book_dir, "chapters")
     raw_dir = os.path.join(book_dir, "raw")
     img_dir = os.path.join(book_dir, "images")
@@ -294,7 +667,21 @@ def main(book_id_or_url, force=False):
     print(f"🌐 正在通过 ego lite 浏览器打开书籍页面 ...", flush=True)
     try:
         setup = ego_setup(book_id, space_arg)
+    except LoginRequired as e:
+        print("\n" + "=" * 55)
+        print("👉 微信读书未登录，无法抓取。")
+        print(f"   （{e}）")
+        print("   请在 ego lite 中登录微信读书（页面右上角「登录」），登录后再运行即可续跑。")
+        print("=" * 55 + "\n", flush=True)
+        return False
     except RuntimeError as e:
+        # 空间归用户控制是硬停止：不新建空间绕过，直接停下等用户发话
+        if "浏览器命令已暂停" in str(e):
+            print("\n" + "=" * 55)
+            print("⏸ 任务空间当前由你控制，按约定不自动接管。")
+            print("   登录完成后回复「继续」，我会接管该空间并续跑。")
+            print("=" * 55 + "\n", flush=True)
+            return False
         if state.get("ego_space_id"):
             print(f"⚠️ 历史任务空间不可用（{e}），自动新建...", flush=True)
             setup = ego_setup(book_id, "weread export " + book_id)
@@ -338,6 +725,7 @@ def main(book_id_or_url, force=False):
     if n == 0:
         print("❌ 未读取到目录，退出")
         return False
+    catalog_styles = catalog_number_styles(catalog)
 
     # 断点续传：匹配已完成章节
     existing_chap_files = sorted(f for f in os.listdir(raw_dir) if f.startswith("chap_") and f.endswith(".json"))
@@ -387,6 +775,8 @@ def main(book_id_or_url, force=False):
     seen_titles = set(completed_titles + [cur_title])
     saved_idx = len(completed_titles)
     buf = []
+    pending_heading = None   # 刚出现、其后还没有任何正文的标题文字（norm 后），用于识别标题的不可见重绘
+    chapter_started = [False]   # 书页上是否已出现当前章的标题行（只有标题的章也要落盘）
     stale = 0
     seen_last = False
     last_after_seen = 0
@@ -403,10 +793,33 @@ def main(book_id_or_url, force=False):
 
     def process_page(step, chars, imgs, got_any_hint=False):
         """与原版一致的页块处理：切页 → 行重组 → 章节匹配 → 实时落盘"""
-        nonlocal buf, cur_title, seen_titles, saved_idx, seen_last
+        nonlocal buf, cur_title, seen_titles, saved_idx, seen_last, pending_heading
         nonlocal seen_page_sigs, seen_imgs, total_words_accum
 
-        pages = split_pages(chars)
+        def save_cur_chapter(at_step):
+            """把当前章落盘。有正文就写；只有标题、没有正文的章（「第二章 如何把陌生人变成熟人」，
+            正文直接从第一节开始）也要写出来，与官方目录一致——但只限书页上确实出现过章节标题之后。"""
+            nonlocal saved_idx
+            if not buf and not chapter_started[0]:
+                return
+            saved_idx += 1
+            body, im_list = render_md_v2(cur_title, buf, saved_idx)
+            txt_len = text_len_of(body)
+            with open(os.path.join(md_dir, "%04d.md" % saved_idx), "w", encoding="utf-8") as f:
+                f.write(body)
+            with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
+                json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
+            note = "" if buf else "（只有标题）"
+            print(f"\n  💾 [章节实时落盘] [{saved_idx:02d}] 《{cur_title}》({txt_len} 字){note}", flush=True)
+            save_crawl_state(book_dir, {
+                "book_id": book_id, "completed": False, "last_step": at_step,
+                "saved_chapter_count": saved_idx, "last_title": cur_title,
+                "seen_titles": list(seen_titles), "total_words": total_words_accum,
+                "ego_space_id": space_id,
+            })
+            chapter_started[0] = False
+
+        pages = split_pages_v2(chars)
         left_imgs = [im for im in imgs if im["left"] < mid]
         right_imgs = [im for im in imgs if im["left"] >= mid]
 
@@ -415,7 +828,7 @@ def main(book_id_or_url, force=False):
         page_blocks = []
 
         for side, pchars in pages:
-            lines = page_lines(pchars)
+            lines = page_lines_v2(pchars)
             if not lines:
                 continue
             sig = norm("".join(ln["text"] for ln in lines))
@@ -428,36 +841,30 @@ def main(book_id_or_url, force=False):
             for ln in lines:
                 txt = ln["text"].strip()
                 step_words += len(txt)
-                matched_title, remainder = match_catalog_title(txt, catalog, seen_titles)
+                action, data = classify_line(txt, ln["cls"], cur_title, catalog, catalog_styles, seen_titles, pending_heading)
 
-                is_new_chapter = False
-                new_title = ""
-                if matched_title and norm(matched_title) != norm(cur_title):
-                    is_new_chapter = True
-                    new_title = matched_title
-                elif ln["cls"] == "title" and norm(txt) != norm(cur_title) and len(txt) <= 40:
-                    is_new_chapter = True
-                    new_title = txt
-
-                if is_new_chapter:
-                    if buf:
-                        saved_idx += 1
-                        body, im_list = render_md(cur_title, buf, saved_idx)
-                        txt_len = len(re.sub(r"<[^>]+>", "", body))
-                        with open(os.path.join(md_dir, "%04d.md" % saved_idx), "w", encoding="utf-8") as f:
-                            f.write(body)
-                        with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
-                            json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
-                        print(f"\n  💾 [章节实时落盘] [{saved_idx:02d}] 《{cur_title}》({txt_len} 字)", flush=True)
-                        save_crawl_state(book_dir, {
-                            "book_id": book_id, "completed": False, "last_step": step,
-                            "saved_chapter_count": saved_idx, "last_title": cur_title,
-                            "seen_titles": list(seen_titles), "total_words": total_words_accum,
-                            "ego_space_id": space_id,
-                        })
+                if action == "chapter":
+                    # 章标题在书页上分两行显示：当前章还没有正文，且这一行接在章标题后面正好是目录条目
+                    # （「第一章」+「如何打造人脉力」）→ 并入当前章标题，不开新章
+                    full = merged_heading(cur_title, txt, catalog) if not buf else None
+                    if full is not None:
+                        cur_title = full
+                        seen_titles.add(cur_title)
+                        pending_heading = norm(txt)
+                        page_blocks.append({"type": "line", "cls": "heading", "text": txt})
+                        print(f"\n  🔗 [第 {step:03d} 页] 章标题分行，合并为: 《{cur_title}》", flush=True)
+                        if last_cat and norm(cur_title) == last_cat:
+                            seen_last = True
+                        continue
+                    new_title, remainder = data
+                    pending_heading = norm(txt)
+                    # 把触发切分的这一行记进逐页原始数据：以后切分规则有变，可以离线重切，不必重抓
+                    page_blocks.append({"type": "line", "cls": "heading", "text": txt})
+                    save_cur_chapter(step)
                     buf = []
                     cur_title = new_title
                     seen_titles.add(cur_title)
+                    chapter_started[0] = True
                     print(f"\n  📑 [第 {step:03d} 页] 识别新章节: 《{cur_title}》", flush=True)
                     if last_cat and norm(cur_title) == last_cat:
                         seen_last = True
@@ -465,11 +872,23 @@ def main(book_id_or_url, force=False):
                         rem_blk = {"type": "line", "cls": "js", "text": remainder}
                         buf.append(rem_blk)
                         page_blocks.append(rem_blk)
+                        pending_heading = None
+                    continue
+
+                if action == "subhead":
+                    pending_heading = norm(txt)
+                    # 章内小标题保留在章内；同一页重复绘制出来的同一条不重复收
+                    if not (buf and buf[-1].get("cls") == "subhead" and buf[-1]["text"] == txt):
+                        sub_blk = {"type": "line", "cls": "subhead", "text": txt}
+                        buf.append(sub_blk)
+                        page_blocks.append(sub_blk)
                     continue
 
                 if buf and buf[-1]["type"] == "line" and buf[-1]["text"] == txt and buf[-1]["cls"] == ln["cls"]:
                     continue
-                line_blk = {"type": "line", "cls": ln["cls"], "text": txt}
+                pending_heading = None
+                # lead（到下一行的行距）用于区分引文块里「段内续行」和「另起一行的条目」
+                line_blk = {"type": "line", "cls": ln["cls"], "text": txt, "lead": ln.get("lead")}
                 buf.append(line_blk)
                 page_blocks.append(line_blk)
 
@@ -502,7 +921,7 @@ def main(book_id_or_url, force=False):
         return got_any, step_words
 
     step = start_step
-    max_steps = start_step + 5000
+    max_steps = start_step + (max_pages or 5000)
     while step < max_steps:
         if step > start_step:
             res = ego_turn_page(space_id, vw, vh)
@@ -538,35 +957,64 @@ def main(book_id_or_url, force=False):
                 break
         step += 1
 
-    if cur_title and buf:
+    # 末章：有正文、或是只有标题的章（书页上出现过它的标题）才落盘
+    if cur_title and (buf or chapter_started[0]):
         saved_idx += 1
-        body, im_list = render_md(cur_title, buf, saved_idx)
-        txt_len = len(re.sub(r"<[^>]+>", "", body))
+        body, im_list = render_md_v2(cur_title, buf, saved_idx)
+        txt_len = text_len_of(body)
         with open(os.path.join(md_dir, "%04d.md" % saved_idx), "w", encoding="utf-8") as f:
             f.write(body)
         with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
             json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
         print(f"\n  💾 [末章落盘] [{saved_idx:02d}] 《{cur_title}》({txt_len} 字)", flush=True)
 
+    truncated = max_pages is not None and step >= max_steps
     save_crawl_state(book_dir, {
-        "book_id": book_id, "completed": True, "last_step": step,
+        "book_id": book_id, "completed": not truncated, "last_step": step,
         "saved_chapter_count": saved_idx, "last_title": cur_title,
         "seen_titles": list(seen_titles), "total_words": total_words_accum,
     })
+    # 英文文本还原的证据（成对字母块 / 行内单词空格 / 折行处空格 各还原了多少处），
+    # 供 verify_book.py 核对；抓取中途崩溃时保留上一次完整抓取留下的文件
+    if not truncated:
+        with open(os.path.join(book_dir, "_english.json"), "w", encoding="utf-8") as f:
+            json.dump({k: ENGLISH_EVIDENCE.get(k, 0) for k in ("latin_pairs", "word_gaps", "wrap_gaps")}, f, ensure_ascii=False, indent=2)
 
     print("\n" + "=" * 50)
-    print(f"🎉 抓取成功！全书已保存 {saved_idx} 个章节，累计 {total_words_accum} 字")
+    if truncated:
+        print(f"⏹ 已达到 --max-pages {max_pages} 的上限：抓了 {step - start_step} 页、{saved_idx} 章，未标记为完成。")
+    else:
+        print(f"🎉 抓取成功！全书已保存 {saved_idx} 个章节，累计 {total_words_accum} 字")
     print("=" * 50)
     ego_finish(space_id)
     download_all_images(raw_dir, img_dir)
     return True
 
 
+def _parse_args(args):
+    """解析命令行参数，返回 (位置参数, 是否 --force, 页数上限或 None)"""
+    positional, force, max_pages, i = [], False, None, 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--force", "-f"):
+            force = True
+        elif a == "--max-pages":
+            i += 1
+            if i >= len(args) or not args[i].isdigit():
+                raise SystemExit(f"--max-pages 后面要跟一个正整数，收到的是: {args[i] if i < len(args) else '空'}")
+            max_pages = int(args[i])
+        elif a.startswith("--max-pages="):
+            max_pages = int(a.split("=", 1)[1])
+        elif not a.startswith("-"):
+            positional.append(a)
+        i += 1
+    return positional, force, max_pages
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("用法: python crawl_weread_ego.py <微信读书链接或ID> [--force]")
+    positional, force_flag, max_pages = _parse_args(sys.argv[1:])
+    if not positional:
+        print("用法: python crawl_weread_ego.py <微信读书链接或ID> [--force] [--max-pages N]")
         sys.exit(1)
-    force_flag = "--force" in sys.argv or "-f" in sys.argv
-    bid = [a for a in sys.argv[1:] if not a.startswith("-")][0]
-    ok = main(extract_book_id(bid), force=force_flag)
+    ok = main(extract_book_id(positional[0]), force=force_flag, max_pages=max_pages)
     sys.exit(0 if ok else 1)

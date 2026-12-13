@@ -101,20 +101,27 @@ def reorder_chapters():
         print("❌ 无章节可重排")
         return
 
-    unknown = [t for _, t in pairs if catalog_index(t, catalog) is None]
+    idx_of = {old: catalog_index(title, catalog) for old, title in pairs}
+
+    # 对上目录的章节按目录顺序排；对不上目录的章节留在原位，跟在它前面最近的一个已匹配章节之后。
+    # （不能一律挪到书末：它们往往是真实内容，挪走会打乱全文顺序。）
+    follows, last = {}, None
+    for old, _ in pairs:          # pairs 已按原编号升序
+        if idx_of[old] is None:
+            follows[old] = last
+        else:
+            last = old
+    unknown = [old for old, _ in pairs if idx_of[old] is None]
     if unknown:
-        print(f"⚠️ {len(unknown)} 章未匹配到目录(将按原顺序排在末尾): {unknown[:5]}")
+        titles = dict(pairs)
+        print(f"⚠️ {len(unknown)} 章未匹配到目录(留在原位，跟在前一章之后): {[titles[o] for o in unknown[:5]]}")
 
-    ordered = sorted(
-        pairs,
-        key=lambda p: (
-            1 if catalog_index(p[1], catalog) is None else 0,
-            catalog_index(p[1], catalog) if catalog_index(p[1], catalog) is not None else 10**6,
-            p[0],
-        ),
-    )
+    ordered = [old for old, _ in pairs if idx_of[old] is None and follows[old] is None]
+    for old in sorted((o for o in idx_of if idx_of[o] is not None), key=lambda o: (idx_of[o], o)):
+        ordered.append(old)
+        ordered += [o for o, _ in pairs if follows.get(o) == old]
 
-    mapping = {old: new for new, (old, _) in enumerate(ordered, start=1)}
+    mapping = {old: new for new, old in enumerate(ordered, start=1)}
     if mapping == {old: old for old, _ in pairs}:
         print("✅ 章节顺序已符合目录，无需重排")
         return
@@ -182,6 +189,78 @@ def reorder_chapters():
     print(f"✅ 重排完成，共 {len(mapping)} 章")
 
 
+def merge_stubs():
+    """把「章扉页碎片」合并回对应章节。
+
+    双栏渲染下，章扉页（"第N章"编号与副标题分行渲染）会被存成独立小章节：
+    - 若目录存在 "第N章 副标题" 条目且另有标题恰为 "第N章" 的文件 →
+      合并：目标文件标题升级为完整目录条目，扉页插图插到章首，删除碎片
+    - 若某既有章节标题已包含碎片标题（跨页断行的标题残片）→ 直接删除碎片
+    """
+    with open(os.path.join(ROOT, "_catalog.json"), encoding="utf-8") as f:
+        catalog = json.load(f)
+
+    files = {}  # num -> (title, body_lines)
+    for fn in sorted(os.listdir(CH_DIR)):
+        m = re.match(r"^(\d+)\.md$", fn)
+        if not m:
+            continue
+        with open(os.path.join(CH_DIR, fn), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        title = lines[0][2:].strip() if lines and lines[0].startswith("# ") else ""
+        files[int(m.group(1))] = (title, lines)
+
+    if not files:
+        return
+
+    merged = deleted = 0
+    for num, (title, lines) in list(files.items()):
+        body = [l for l in lines[1:] if l.strip() and not l.startswith("![")]
+        imgs = [l for l in lines[1:] if l.startswith("![")]
+        text = "".join(body)
+        if len(text) >= 60 or not title:
+            continue  # 正文充足的不是碎片
+
+        entry = next((c for c in catalog if norm(title) and norm(title) in norm(c)), None)
+        if not entry or norm(entry) == norm(title):
+            continue
+        prefix = entry.split(" ")[0] if " " in entry else ""
+        target = next((n for n, (t, _) in files.items() if prefix and norm(t) == norm(prefix)), None)
+
+        if target is not None and target != num:
+            tp = os.path.join(CH_DIR, "%04d.md" % target)
+            tlines = open(tp, encoding="utf-8").read().splitlines()
+            new = ["# " + entry, ""] + imgs + tlines[1:]
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write("\n".join(new) + "\n")
+            os.remove(os.path.join(CH_DIR, "%04d.md" % num))
+            rj = os.path.join(RAW_DIR, "chap_%04d.json" % num)
+            if os.path.exists(rj):
+                os.remove(rj)
+            jp = os.path.join(RAW_DIR, "chap_%04d.json" % target)
+            if os.path.exists(jp):
+                d = json.load(open(jp, encoding="utf-8"))
+                d["title"] = entry
+                json.dump(d, open(jp, "w", encoding="utf-8"), ensure_ascii=False)
+            merged += 1
+            print(f"🔗 合并扉页: 《{entry[:30]}》 ← {num:04d}.md")
+        else:
+            dup = next((n for n, (t, _) in files.items() if n != num and norm(title) in norm(t)), None)
+            if dup is not None:
+                os.remove(os.path.join(CH_DIR, "%04d.md" % num))
+                rj = os.path.join(RAW_DIR, "chap_%04d.json" % num)
+                if os.path.exists(rj):
+                    os.remove(rj)
+                deleted += 1
+                print(f"🗑️ 删除重复标题残片: {num:04d}.md《{title[:24]}》")
+
+    if merged or deleted:
+        print(f"✅ 碎片处理完成: 合并 {merged}，删除 {deleted}")
+    else:
+        print("✅ 无扉页碎片需处理")
+
+
 if __name__ == "__main__":
     fix_meta()
     reorder_chapters()
+    merge_stubs()
